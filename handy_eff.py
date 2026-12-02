@@ -207,29 +207,20 @@ def fx_glass(patch):
     return _upscale_back(glass, patch.shape)
 
 
+DUOTONE_LUT = make_gradient_lut([
+    (0.0 / 3.0, (70, 20, 10)),
+    (1.0 / 3.0, (140, 40, 120)),
+    (2.0 / 3.0, (90, 60, 235)),
+    (3.0 / 3.0, (225, 215, 255)),
+])
+
+
 def fx_duotone(patch):
     """Elegant two-tone gradient map (deep navy -> violet -> hot pink)."""
     small, _ = _resize_for_work(patch)
     gray = cv2.cvtColor(small, cv2.COLOR_BGR2GRAY)
     gray = cv2.equalizeHist(gray)
-
-    stops = np.array([
-        [70, 20, 10],
-        [140, 40, 120],
-        [90, 60, 235],
-        [225, 215, 255],
-    ], dtype=np.float32)
-
-    lut = np.zeros((256, 3), dtype=np.uint8)
-    n = len(stops) - 1
-    for i in range(256):
-        t = i / 255.0
-        seg = min(int(t * n), n - 1)
-        local_t = (t * n) - seg
-        color = stops[seg] * (1 - local_t) + stops[seg + 1] * local_t
-        lut[i] = color.astype(np.uint8)
-
-    out_small = lut[gray]
+    out_small = cv2.applyColorMap(gray, DUOTONE_LUT)
     return _upscale_back(out_small, patch.shape)
 
 
@@ -405,131 +396,137 @@ def main():
     fps = 0.0
     prev_tick = cv2.getTickCount()
 
-    while True:
-        ok, frame = cap.read()
-        if not ok:
-            break
-        frame = cv2.flip(frame, 1)
-        h, w = frame.shape[:2]
+    try:
+        while True:
+            ok, frame = cap.read()
+            if not ok:
+                break
+            frame = cv2.flip(frame, 1)
+            h, w = frame.shape[:2]
 
-        small = cv2.resize(frame, (0, 0), fx=DETECT_SCALE, fy=DETECT_SCALE)
-        rgb = cv2.cvtColor(small, cv2.COLOR_BGR2RGB)
-        results = hands.process(rgb)
+            small = cv2.resize(frame, (0, 0), fx=DETECT_SCALE, fy=DETECT_SCALE)
+            rgb = cv2.cvtColor(small, cv2.COLOR_BGR2RGB)
+            results = hands.process(rgb)
 
-        detected = []  # (center_x, index_xy, thumb_xy, mid_xy, span_px)
-        if results.multi_hand_landmarks:
-            for hand_lm in results.multi_hand_landmarks:
-                anchor = hand_anchor(hand_lm.landmark)
-                if anchor is not None:
-                    idx_tip, thumb_tip, span = anchor
-                    idx_xy = np.array([idx_tip.x * w, idx_tip.y * h], np.float32)
-                    thumb_xy = np.array([thumb_tip.x * w, thumb_tip.y * h], np.float32)
-                    detected.append((
-                        idx_tip.x, idx_xy, thumb_xy,
-                        (idx_xy + thumb_xy) * 0.5,   # hand's mid point
-                        span * w,                    # hand size in ~pixels
-                    ))
-                if show_skeleton:
-                    mp_drawing.draw_landmarks(frame, hand_lm, mp_hands.HAND_CONNECTIONS)
+            detected = []  # (center_x, index_xy, thumb_xy, mid_xy, span_px)
+            if results.multi_hand_landmarks:
+                for hand_lm in results.multi_hand_landmarks:
+                    anchor = hand_anchor(hand_lm.landmark)
+                    if anchor is not None:
+                        idx_tip, thumb_tip, span = anchor
+                        idx_xy = np.array([idx_tip.x * w, idx_tip.y * h], np.float32)
+                        thumb_xy = np.array([thumb_tip.x * w, thumb_tip.y * h], np.float32)
+                        detected.append((
+                            idx_tip.x, idx_xy, thumb_xy,
+                            (idx_xy + thumb_xy) * 0.5,   # hand's mid point
+                            span * w,                    # hand size in ~pixels
+                        ))
+                    if show_skeleton:
+                        mp_drawing.draw_landmarks(frame, hand_lm, mp_hands.HAND_CONNECTIONS)
 
-        output = frame
-        corners = None
-        if cooldown > 0:
-            cooldown -= 1
+            output = frame
+            corners = None
+            if cooldown > 0:
+                cooldown -= 1
 
-        if len(detected) >= 2:
-            detected.sort(key=lambda d: d[0])          # leftmost first
-            left, right = detected[0], detected[-1]
-            target = [left[1], left[2], right[1], right[2]]  # li, lt, ri, rt
-            if smoothed is None:
-                smoothed = [p.copy() for p in target]
-            else:
-                for i in range(4):
-                    smoothed[i] += (target[i] - smoothed[i]) * SMOOTH
-            corners = smoothed
-            miss_streak = 0
-
-            # Filter changes when you bring your two hands close together.
-            # Distance is measured in hand-widths so it works at any camera
-            # distance. Spread back out to re-arm for the next change.
-            inter = float(np.linalg.norm(left[3] - right[3]))
-            gap = inter / ((left[4] + right[4]) * 0.5 + 1e-6)
-            if gap < NEAR_ON:
-                if not near and cooldown == 0:
-                    effect_idx = (effect_idx + 1) % len(EFFECTS)
-                    cooldown = CHANGE_COOLDOWN
-                near = True
-            elif gap > NEAR_OFF:
-                near = False
-        else:
-            # Brief detection dropout: hold the last shape so it doesn't flicker.
-            miss_streak += 1
-            if miss_streak <= HOLD_FRAMES and smoothed is not None:
+            if len(detected) >= 2:
+                detected.sort(key=lambda d: d[0])          # leftmost first
+                left, right = detected[0], detected[-1]
+                target = [left[1], left[2], right[1], right[2]]  # li, lt, ri, rt
+                if smoothed is None:
+                    smoothed = [p.copy() for p in target]
+                else:
+                    for i in range(4):
+                        smoothed[i] += (target[i] - smoothed[i]) * SMOOTH
                 corners = smoothed
+                miss_streak = 0
+
+                # Filter changes when you bring your two hands close together.
+                # Distance is measured in hand-widths so it works at any camera
+                # distance. Spread back out to re-arm for the next change.
+                inter = float(np.linalg.norm(left[3] - right[3]))
+                gap = inter / ((left[4] + right[4]) * 0.5 + 1e-6)
+                if gap < NEAR_ON:
+                    if not near and cooldown == 0:
+                        effect_idx = (effect_idx + 1) % len(EFFECTS)
+                        cooldown = CHANGE_COOLDOWN
+                    near = True
+                elif gap > NEAR_OFF:
+                    near = False
             else:
-                smoothed = None
-                near = False
+                # Brief detection dropout: hold the last shape so it doesn't flicker.
+                miss_streak += 1
+                if miss_streak <= HOLD_FRAMES and smoothed is not None:
+                    corners = smoothed
+                else:
+                    smoothed = None
+                    near = False
 
-        if corners is not None:
-            pts_i = np.round(cv2.convexHull(np.array(corners, np.float32)).reshape(-1, 2)).astype(np.int32)
-            x, y, bw, bh = cv2.boundingRect(pts_i)
-            x0, y0 = max(0, x), max(0, y)
-            x1, y1 = min(w, x + bw), min(h, y + bh)
-            if x1 - x0 > 20 and y1 - y0 > 20:
-                patch = frame[y0:y1, x0:x1]
-                processed = apply_effect(EFFECTS[effect_idx][1], patch)
+            if corners is not None:
+                pts_i = np.round(cv2.convexHull(np.array(corners, np.float32)).reshape(-1, 2)).astype(np.int32)
+                x, y, bw, bh = cv2.boundingRect(pts_i)
+                x0, y0 = max(0, x), max(0, y)
+                x1, y1 = min(w, x + bw), min(h, y + bh)
+                if x1 - x0 > 20 and y1 - y0 > 20:
+                    patch = frame[y0:y1, x0:x1]
+                    processed = apply_effect(EFFECTS[effect_idx][1], patch)
 
-                mask = np.zeros((y1 - y0, x1 - x0), np.uint8)
-                cv2.fillConvexPoly(mask, pts_i - [x0, y0], 255)
-                sel = mask.astype(bool)
-                roi = output[y0:y1, x0:x1]
-                roi[sel] = processed[sel]                # instant hard-edge copy, no border
+                    mask = np.zeros((y1 - y0, x1 - x0), np.uint8)
+                    cv2.fillConvexPoly(mask, pts_i - [x0, y0], 255)
+                    sel = mask.astype(bool)
+                    roi = output[y0:y1, x0:x1]
+                    roi[sel] = processed[sel]                # instant hard-edge copy, no border
 
-        # Record the CLEAN composited frame (before any UI overlays are drawn).
-        # Write as many frames as real elapsed time calls for at REC_FPS, so the
-        # clip plays back at true speed regardless of the live processing rate.
+            # Record the CLEAN composited frame (before any UI overlays are drawn).
+            # Write as many frames as real elapsed time calls for at REC_FPS, so the
+            # clip plays back at true speed regardless of the live processing rate.
+            if writer is not None:
+                elapsed = (cv2.getTickCount() - rec_start) / cv2.getTickFrequency()
+                due = min(int(elapsed * REC_FPS), frames_written + 3)  # cap catch-up bursts
+                while frames_written < due:
+                    writer.write(output)
+                    frames_written += 1
+
+            # FPS (exponential moving average)
+            now = cv2.getTickCount()
+            inst = cv2.getTickFrequency() / max(1, (now - prev_tick))
+            prev_tick = now
+            fps = inst if fps == 0 else fps * 0.9 + inst * 0.1
+            cv2.putText(output, f"{fps:4.0f} fps", (w - 110, 30),
+                        cv2.FONT_HERSHEY_SIMPLEX, 0.6, (120, 255, 120), 2, cv2.LINE_AA)
+            cv2.putText(output, EFFECTS[effect_idx][0], (16, h - 18),
+                        cv2.FONT_HERSHEY_SIMPLEX, 0.7, (255, 255, 255), 2, cv2.LINE_AA)
+            if writer is not None:                            # preview-only REC badge
+                cv2.circle(output, (26, 26), 9, (0, 0, 255), -1)
+                cv2.putText(output, "REC", (42, 33), cv2.FONT_HERSHEY_SIMPLEX,
+                            0.7, (0, 0, 255), 2, cv2.LINE_AA)
+
+            cv2.imshow("Hand Frame FX", output)
+            key = cv2.waitKey(1) & 0xFF
+            if key == ord('q'):
+                break
+            elif key == ord('l'):
+                show_skeleton = not show_skeleton
+            elif key == ord(' '):
+                effect_idx = (effect_idx + 1) % len(EFFECTS)
+            elif key == ord('r'):
+                if writer is None:
+                    writer, rec_path = start_recording(w, h)
+                    rec_start = cv2.getTickCount()
+                    frames_written = 0
+                else:
+                    writer.release()
+                    writer = None
+                    print(f"Saved recording -> {rec_path}")
+    except KeyboardInterrupt:
+        pass
+    finally:
         if writer is not None:
-            elapsed = (cv2.getTickCount() - rec_start) / cv2.getTickFrequency()
-            due = min(int(elapsed * REC_FPS), frames_written + 3)  # cap catch-up bursts
-            while frames_written < due:
-                writer.write(output)
-                frames_written += 1
-
-        # FPS (exponential moving average)
-        now = cv2.getTickCount()
-        inst = cv2.getTickFrequency() / max(1, (now - prev_tick))
-        prev_tick = now
-        fps = inst if fps == 0 else fps * 0.9 + inst * 0.1
-        cv2.putText(output, f"{fps:4.0f} fps", (w - 110, 30),
-                    cv2.FONT_HERSHEY_SIMPLEX, 0.6, (120, 255, 120), 2, cv2.LINE_AA)
-        if writer is not None:                            # preview-only REC badge
-            cv2.circle(output, (26, 26), 9, (0, 0, 255), -1)
-            cv2.putText(output, "REC", (42, 33), cv2.FONT_HERSHEY_SIMPLEX,
-                        0.7, (0, 0, 255), 2, cv2.LINE_AA)
-
-        cv2.imshow("Hand Frame FX", output)
-        key = cv2.waitKey(1) & 0xFF
-        if key == ord('q'):
-            break
-        elif key == ord('l'):
-            show_skeleton = not show_skeleton
-        elif key == ord(' '):
-            effect_idx = (effect_idx + 1) % len(EFFECTS)
-        elif key == ord('r'):
-            if writer is None:
-                writer, rec_path = start_recording(w, h)
-                rec_start = cv2.getTickCount()
-                frames_written = 0
-            else:
-                writer.release()
-                writer = None
-                print(f"Saved recording -> {rec_path}")
-
-    if writer is not None:
-        writer.release()
-        print(f"Saved recording -> {rec_path}")
-    cap.release()
-    cv2.destroyAllWindows()
+            writer.release()
+            print(f"Saved recording -> {rec_path}")
+        hands.close()
+        cap.release()
+        cv2.destroyAllWindows()
 
 
 if __name__ == "__main__":
