@@ -10,7 +10,7 @@ Writes effects_contact_sheet.png next to this file.
 """
 
 import os
-import sys
+import argparse
 import cv2
 import numpy as np
 
@@ -66,8 +66,15 @@ def label(tile, text):
 
 
 def main():
-    src = get_source(sys.argv[1] if len(sys.argv) > 1 else None)
-    tw, th = 420, int(420 * src.shape[0] / src.shape[1])
+    parser = argparse.ArgumentParser(description="Make a Hand Frame FX effect preview")
+    parser.add_argument("source", nargs="?", help="Image path or 'cam'")
+    parser.add_argument("--output", default=OUT, help="Output PNG or JPEG file")
+    parser.add_argument("--width", type=int, default=420, help="Preview tile width")
+    args = parser.parse_args()
+
+    src = get_source(args.source)
+    tw = max(1, args.width)
+    th = int(tw * src.shape[0] / src.shape[1])
     src = cv2.resize(src, (tw, th))
 
     tiles = [label(src.copy(), "original")]
@@ -81,8 +88,8 @@ def main():
         x = i * (tw + pad)
         grid[0:th, x:x + tw] = tile
 
-    cv2.imwrite(OUT, grid)
-    print(f"Wrote {OUT}  ({ncols} tiles: original + {len(EFFECTS)} effects)")
+    cv2.imwrite(args.output, grid)
+    print(f"Wrote {args.output}  ({ncols} tiles: original + {len(EFFECTS)} effects)")
 
 
 if __name__ == "__main__":

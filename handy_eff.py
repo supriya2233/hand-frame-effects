@@ -20,12 +20,21 @@ Run:
     python3 handy_eff.py
 """
 
-import os
-from datetime import datetime
+import argparse
+import json
 
 import cv2
 import numpy as np
 import mediapipe as mp
+
+from app_config import AppConfig
+from camera import find_available_cameras
+from color_presets import get_palette, load_palette_file
+from effect_presets import PRESETS
+from effect_registry import EffectDefinition
+from hand_geometry import hand_anchor
+from recorder import start_recording
+from session_store import load_session, save_session
 
 mp_hands = mp.solutions.hands
 mp_drawing = mp.solutions.drawing_utils
@@ -106,13 +115,27 @@ COMIC_LUT = make_gradient_lut([
     (1.00, (240, 250, 255)),  # white
 ])
 
+ACTIVE_PALETTE = "default"
+PALETTE_LUT_CACHE = {}
+
+
+def get_effect_palette_lut(effect_name):
+    key = (ACTIVE_PALETTE, effect_name)
+    if key not in PALETTE_LUT_CACHE:
+        palette = get_palette(ACTIVE_PALETTE)
+        stops = palette.get(effect_name)
+        if stops is None:
+            stops = get_palette("default")[effect_name]
+        PALETTE_LUT_CACHE[key] = make_gradient_lut(stops)
+    return PALETTE_LUT_CACHE[key]
+
 
 def fx_comic(patch):
     """Pop-art comic — flat red / orange / yellow posterization."""
     gray = cv2.cvtColor(patch, cv2.COLOR_BGR2GRAY)
     gray = cv2.equalizeHist(gray)
     gray = (gray & 0xC0)                                     # posterize to 4 levels
-    return cv2.applyColorMap(gray, COMIC_LUT)
+    return cv2.applyColorMap(gray, get_effect_palette_lut("comic"))
 
 
 def fx_hero_suit(patch):
@@ -201,7 +224,8 @@ def fx_glass(patch):
     streak = np.exp(-((diag - 0.35) ** 2) / (2 * 0.03 ** 2)) * 60.0
     glass = np.clip(glass.astype(np.float32) + streak[..., None], 0, 255).astype(np.uint8)
 
-    noise = np.random.randint(-6, 6, glass.shape, dtype=np.int16)
+    noise_rng = np.random.default_rng(42)
+    noise = noise_rng.integers(-6, 6, glass.shape, dtype=np.int16)
     glass = np.clip(glass.astype(np.int16) + noise, 0, 255).astype(np.uint8)
 
     return _upscale_back(glass, patch.shape)
@@ -220,7 +244,7 @@ def fx_duotone(patch):
     small, _ = _resize_for_work(patch)
     gray = cv2.cvtColor(small, cv2.COLOR_BGR2GRAY)
     gray = cv2.equalizeHist(gray)
-    out_small = cv2.applyColorMap(gray, DUOTONE_LUT)
+    out_small = cv2.applyColorMap(gray, get_effect_palette_lut("duotone"))
     return _upscale_back(out_small, patch.shape)
 
 
@@ -286,25 +310,27 @@ def fx_neon_bloom(patch):
     return _upscale_back(out_small, patch.shape)
 
 
-EFFECTS = [
-    ("comic", fx_comic),
-    ("glass", fx_glass),
-    ("duotone", fx_duotone),
-    ("paper", fx_paper),
-    ("colorpop red", fx_colorpop_red),
-    ("grid", fx_grid),
-    ("holographic", fx_holographic),
-    ("hero suit", fx_hero_suit),
-    ("neon bloom", fx_neon_bloom),
+EFFECT_REGISTRY = [
+    EffectDefinition("comic", "poster", fx_comic),
+    EffectDefinition("glass", "soft", fx_glass),
+    EffectDefinition("duotone", "color", fx_duotone),
+    EffectDefinition("paper", "sketch", fx_paper),
+    EffectDefinition("colorpop red", "color", fx_colorpop_red),
+    EffectDefinition("grid", "graphic", fx_grid),
+    EffectDefinition("holographic", "iridescent", fx_holographic),
+    EffectDefinition("hero suit", "cinematic", fx_hero_suit),
+    EffectDefinition("neon bloom", "glow", fx_neon_bloom),
 ]
+
+EFFECTS = [(effect.name, effect.apply) for effect in EFFECT_REGISTRY]
 
 FX_MAX_DIM = 420  # cap effect working resolution -> stable FPS on big quads
 
 
-def apply_effect(effect, patch):
+def apply_effect(effect, patch, max_dim=FX_MAX_DIM):
     """Run an effect at a capped resolution so a huge quad can't tank the FPS."""
     h, w = patch.shape[:2]
-    scale = FX_MAX_DIM / max(h, w)
+    scale = max_dim / max(h, w)
     if scale >= 1.0:
         return effect(patch)
     small = cv2.resize(patch, (max(1, int(w * scale)), max(1, int(h * scale))))
@@ -316,23 +342,6 @@ def apply_effect(effect, patch):
 # or fully open palm) is a valid frame anchor. Only a closed fist is ignored.
 # --------------------------------------------------------------------------
 
-def _dist(a, b):
-    return ((a.x - b.x) ** 2 + (a.y - b.y) ** 2) ** 0.5
-
-
-def hand_anchor(lm):
-    """Return (index_tip, thumb_tip, span) for any detected hand.
-
-    span = index-MCP-to-wrist length (a scale-invariant 'hand size' used to
-    normalise the between-hands distance). No pose gate at all: a pinched hand
-    (thumb + index together) stays tracked, so pinching ONE hand just collapses
-    its two anchors into a point (making a triangle) instead of dropping the
-    hand and killing the whole frame.
-    """
-    span = _dist(lm[5], lm[0]) + 1e-6
-    return lm[8], lm[4], span
-
-
 # --------------------------------------------------------------------------
 # Recording
 # --------------------------------------------------------------------------
@@ -341,31 +350,41 @@ REC_FPS = 30  # playback frame rate; frames are written on a wall-clock schedule
               # so the video always plays back at real-time speed (no 2x effect).
 
 
-def start_recording(w, h):
-    """Open a VideoWriter next to this script. Returns (writer, path)."""
-    stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
-    here = os.path.dirname(os.path.abspath(__file__))
-    for ext, codec in ((".mp4", "mp4v"), (".avi", "XVID")):
-        path = os.path.join(here, f"hand_frame_fx_{stamp}{ext}")
-        writer = cv2.VideoWriter(path, cv2.VideoWriter_fourcc(*codec), REC_FPS, (w, h))
-        if writer.isOpened():
-            print(f"Recording -> {path}  (press r to stop)")
-            return writer, path
-        writer.release()
-    print("Could not open a video writer — recording unavailable.")
-    return None, None
-
-
 # --------------------------------------------------------------------------
 # Main loop
 # --------------------------------------------------------------------------
 
-def main():
-    cap = cv2.VideoCapture(0)
+def main(config=None):
+    config = config or AppConfig()
+    global ACTIVE_PALETTE
+    if config.palette_file:
+        load_palette_file(config.palette_file)
+    ACTIVE_PALETTE = config.palette
+    get_effect_palette_lut("comic")
+    get_effect_palette_lut("duotone")
+    cap = cv2.VideoCapture(
+        config.video_path if config.video_path else config.camera_index
+    )
     if not cap.isOpened():
-        raise SystemExit("Could not open webcam (index 0). Try a different camera index.")
-    cap.set(cv2.CAP_PROP_FRAME_WIDTH, 960)
-    cap.set(cv2.CAP_PROP_FRAME_HEIGHT, 540)
+        if config.video_path:
+            raise SystemExit(
+                f"Could not open video file: {config.video_path}. "
+                "Check the path and supported video codec."
+            )
+        available = find_available_cameras()
+        if available:
+            choices = ", ".join(str(index) for index in available)
+            raise SystemExit(
+                f"Could not open camera {config.camera_index}. "
+                f"Available camera numbers: {choices}. "
+                "Try --camera with one of these numbers."
+            )
+        raise SystemExit(
+            f"Could not open camera {config.camera_index}. "
+            "Check that a webcam is connected and camera permission is allowed."
+        )
+    cap.set(cv2.CAP_PROP_FRAME_WIDTH, config.frame_width)
+    cap.set(cv2.CAP_PROP_FRAME_HEIGHT, config.frame_height)
     cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)  # lowest latency
 
     hands = mp_hands.Hands(
@@ -375,15 +394,17 @@ def main():
         min_tracking_confidence=0.5,  # keep cheap tracking mode alive
     )
 
-    DETECT_SCALE = 0.5                # run detection on a half-size frame
-    SMOOTH = 0.55                     # corner smoothing (1.0 = raw/instant, lower = smoother)
+    DETECT_SCALE = config.detect_scale
+    SMOOTH = config.smoothing
     # Between-hands distance (in hand-widths) that triggers the next filter:
     # bring hands CLOSER than NEAR_ON to switch, spread past NEAR_OFF to re-arm.
-    NEAR_ON, NEAR_OFF = 1.5, 2.6
-    HOLD_FRAMES = 5                   # keep last shape briefly to ride out dropouts
-    CHANGE_COOLDOWN = 5               # min frames between filter changes
+    NEAR_ON, NEAR_OFF = config.near_on, config.near_off
+    HOLD_FRAMES = config.hold_frames
+    CHANGE_COOLDOWN = config.change_cooldown
 
-    show_skeleton = False
+    show_skeleton = config.show_skeleton
+    show_controls = False
+    effect_strength = config.effect_strength
     effect_idx = 0
     near = False                      # are hands currently held close together?
     cooldown = 0
@@ -393,6 +414,9 @@ def main():
     frames_written = 0                # frames written so far this recording
     smoothed = None                   # smoothed [li, lt, ri, rt] as float xy
     miss_streak = 0
+    previous_hands = None
+    detected_count = 0
+    gesture_gap = None
     fps = 0.0
     prev_tick = cv2.getTickCount()
 
@@ -421,17 +445,33 @@ def main():
                             (idx_xy + thumb_xy) * 0.5,   # hand's mid point
                             span * w,                    # hand size in ~pixels
                         ))
-                    if show_skeleton:
-                        mp_drawing.draw_landmarks(frame, hand_lm, mp_hands.HAND_CONNECTIONS)
-
             output = frame
             corners = None
+            detected_count = len(detected)
+            gesture_gap = None
             if cooldown > 0:
                 cooldown -= 1
 
             if len(detected) >= 2:
-                detected.sort(key=lambda d: d[0])          # leftmost first
-                left, right = detected[0], detected[-1]
+                detected.sort(key=lambda d: d[0])
+                if previous_hands is None:
+                    left, right = detected[0], detected[-1]
+                else:
+                    old_left, old_right = previous_hands
+                    first, second = detected[0], detected[-1]
+                    normal_cost = (
+                        np.linalg.norm(first[3] - old_left)
+                        + np.linalg.norm(second[3] - old_right)
+                    )
+                    swapped_cost = (
+                        np.linalg.norm(second[3] - old_left)
+                        + np.linalg.norm(first[3] - old_right)
+                    )
+                    if swapped_cost < normal_cost:
+                        left, right = second, first
+                    else:
+                        left, right = first, second
+                previous_hands = [left[3].copy(), right[3].copy()]
                 target = [left[1], left[2], right[1], right[2]]  # li, lt, ri, rt
                 if smoothed is None:
                     smoothed = [p.copy() for p in target]
@@ -446,6 +486,7 @@ def main():
                 # distance. Spread back out to re-arm for the next change.
                 inter = float(np.linalg.norm(left[3] - right[3]))
                 gap = inter / ((left[4] + right[4]) * 0.5 + 1e-6)
+                gesture_gap = gap
                 if gap < NEAR_ON:
                     if not near and cooldown == 0:
                         effect_idx = (effect_idx + 1) % len(EFFECTS)
@@ -461,6 +502,7 @@ def main():
                 else:
                     smoothed = None
                     near = False
+                    previous_hands = None
 
             if corners is not None:
                 pts_i = np.round(cv2.convexHull(np.array(corners, np.float32)).reshape(-1, 2)).astype(np.int32)
@@ -469,20 +511,49 @@ def main():
                 x1, y1 = min(w, x + bw), min(h, y + bh)
                 if x1 - x0 > 20 and y1 - y0 > 20:
                     patch = frame[y0:y1, x0:x1]
-                    processed = apply_effect(EFFECTS[effect_idx][1], patch)
+                    processed = apply_effect(
+                        EFFECTS[effect_idx][1],
+                        patch,
+                        config.effect_work_resolution,
+                    )
 
                     mask = np.zeros((y1 - y0, x1 - x0), np.uint8)
                     cv2.fillConvexPoly(mask, pts_i - [x0, y0], 255)
-                    sel = mask.astype(bool)
                     roi = output[y0:y1, x0:x1]
-                    roi[sel] = processed[sel]                # instant hard-edge copy, no border
+                    if config.frame_feather > 0:
+                        kernel_size = max(3, config.frame_feather * 2 + 1)
+                        if kernel_size % 2 == 0:
+                            kernel_size += 1
+                        mask = cv2.GaussianBlur(mask, (kernel_size, kernel_size), 0)
+                    alpha = (mask.astype(np.float32) / 255.0)[..., None]
+                    composited = (
+                        processed.astype(np.float32) * alpha
+                        + roi.astype(np.float32) * (1.0 - alpha)
+                    ).astype(np.uint8)
+                    if effect_strength < 0.999:
+                        composited = cv2.addWeighted(
+                            composited,
+                            effect_strength,
+                            roi,
+                            1.0 - effect_strength,
+                            0,
+                        )
+                    roi[:] = composited
+
+            if show_skeleton and results.multi_hand_landmarks:
+                for hand_lm in results.multi_hand_landmarks:
+                    mp_drawing.draw_landmarks(
+                        output,
+                        hand_lm,
+                        mp_hands.HAND_CONNECTIONS,
+                    )
 
             # Record the CLEAN composited frame (before any UI overlays are drawn).
             # Write as many frames as real elapsed time calls for at REC_FPS, so the
             # clip plays back at true speed regardless of the live processing rate.
             if writer is not None:
                 elapsed = (cv2.getTickCount() - rec_start) / cv2.getTickFrequency()
-                due = min(int(elapsed * REC_FPS), frames_written + 3)  # cap catch-up bursts
+                due = min(int(elapsed * config.recording_fps), frames_written + 3)  # cap catch-up bursts
                 while frames_written < due:
                     writer.write(output)
                     frames_written += 1
@@ -496,10 +567,106 @@ def main():
                         cv2.FONT_HERSHEY_SIMPLEX, 0.6, (120, 255, 120), 2, cv2.LINE_AA)
             cv2.putText(output, EFFECTS[effect_idx][0], (16, h - 18),
                         cv2.FONT_HERSHEY_SIMPLEX, 0.7, (255, 255, 255), 2, cv2.LINE_AA)
+            if detected_count >= 2:
+                status = f"Hands: {detected_count} detected"
+                status_color = (80, 220, 120)
+            else:
+                status = f"Hands: {detected_count} detected"
+                status_color = (80, 160, 255)
+            cv2.putText(output, status, (16, 56),
+                        cv2.FONT_HERSHEY_SIMPLEX, 0.55, status_color, 2, cv2.LINE_AA)
+            if gesture_gap is not None:
+                gesture_text = f"Gesture: close ({gesture_gap:.1f})" if gesture_gap < NEAR_ON else f"Gesture: spread ({gesture_gap:.1f})"
+                cv2.putText(output, gesture_text, (16, 82),
+                            cv2.FONT_HERSHEY_SIMPLEX, 0.50, (255, 255, 180), 1, cv2.LINE_AA)
+            elif detected_count < 2:
+                guide_x = int(w * 0.2)
+                guide_y = int(h * 0.15)
+                guide_w = int(w * 0.6)
+                guide_h = int(h * 0.7)
+                guide_color = (180, 180, 180)
+                guide_size = 35
+                cv2.line(output, (guide_x, guide_y), (guide_x + guide_size, guide_y), guide_color, 2)
+                cv2.line(output, (guide_x, guide_y), (guide_x, guide_y + guide_size), guide_color, 2)
+                cv2.line(output, (guide_x + guide_w, guide_y), (guide_x + guide_w - guide_size, guide_y), guide_color, 2)
+                cv2.line(output, (guide_x + guide_w, guide_y), (guide_x + guide_w, guide_y + guide_size), guide_color, 2)
+                cv2.line(output, (guide_x, guide_y + guide_h), (guide_x + guide_size, guide_y + guide_h), guide_color, 2)
+                cv2.line(output, (guide_x, guide_y + guide_h), (guide_x, guide_y + guide_h - guide_size), guide_color, 2)
+                cv2.line(output, (guide_x + guide_w, guide_y + guide_h), (guide_x + guide_w - guide_size, guide_y + guide_h), guide_color, 2)
+                cv2.line(output, (guide_x + guide_w, guide_y + guide_h), (guide_x + guide_w, guide_y + guide_h - guide_size), guide_color, 2)
             if writer is not None:                            # preview-only REC badge
                 cv2.circle(output, (26, 26), 9, (0, 0, 255), -1)
                 cv2.putText(output, "REC", (42, 33), cv2.FONT_HERSHEY_SIMPLEX,
                             0.7, (0, 0, 255), 2, cv2.LINE_AA)
+
+            if show_controls:
+                panel_x = max(10, w - 230)
+                panel_y = 48
+                row_height = 24
+                panel_height = 44 + len(EFFECTS) * row_height
+                cv2.rectangle(
+                    output,
+                    (panel_x - 10, panel_y - 10),
+                    (w - 10, panel_y + panel_height),
+                    (25, 25, 25),
+                    -1,
+                )
+                cv2.putText(
+                    output,
+                    "Controls",
+                    (panel_x, panel_y + 14),
+                    cv2.FONT_HERSHEY_SIMPLEX,
+                    0.55,
+                    (255, 255, 255),
+                    1,
+                    cv2.LINE_AA,
+                )
+                for index, (name, _) in enumerate(EFFECTS):
+                    y = panel_y + 38 + index * row_height
+                    color = (80, 220, 255) if index == effect_idx else (210, 210, 210)
+                    prefix = "> " if index == effect_idx else "  "
+                    cv2.putText(
+                        output,
+                        prefix + name,
+                        (panel_x, y),
+                        cv2.FONT_HERSHEY_SIMPLEX,
+                        0.48,
+                        color,
+                        1,
+                        cv2.LINE_AA,
+                    )
+                footer_y = panel_y + 38 + len(EFFECTS) * row_height
+                cv2.putText(
+                    output,
+                    "C: close  N/P: effects  L: lines  R: record",
+                    (panel_x, footer_y),
+                    cv2.FONT_HERSHEY_SIMPLEX,
+                    0.38,
+                    (180, 180, 180),
+                    1,
+                    cv2.LINE_AA,
+                )
+                cv2.putText(
+                    output,
+                    f"+/-: strength {effect_strength:.0%}",
+                    (panel_x, footer_y + 18),
+                    cv2.FONT_HERSHEY_SIMPLEX,
+                    0.38,
+                    (180, 180, 180),
+                    1,
+                    cv2.LINE_AA,
+                )
+                for index, (preset_name, _, _) in enumerate(PRESETS, start=1):
+                    cv2.putText(
+                        output,
+                        f"{index}: {preset_name}",
+                        (panel_x, footer_y + 36 + index * 18),
+                        cv2.FONT_HERSHEY_SIMPLEX,
+                        0.38,
+                        (180, 180, 180),
+                        1,
+                        cv2.LINE_AA,
+                    )
 
             cv2.imshow("Hand Frame FX", output)
             key = cv2.waitKey(1) & 0xFF
@@ -507,11 +674,54 @@ def main():
                 break
             elif key == ord('l'):
                 show_skeleton = not show_skeleton
+            elif key == ord('c'):
+                show_controls = not show_controls
+            elif key == ord('n'):
+                effect_idx = (effect_idx + 1) % len(EFFECTS)
+            elif key == ord('p'):
+                effect_idx = (effect_idx - 1) % len(EFFECTS)
+            elif key in (ord('+'), ord('=')):
+                effect_strength = min(1.0, effect_strength + 0.1)
+            elif key in (ord('-'), ord('_')):
+                effect_strength = max(0.0, effect_strength - 0.1)
+            elif key == ord('0'):
+                effect_strength = 1.0
+            elif key == ord('s'):
+                effect_name = EFFECTS[effect_idx][0]
+                save_session("hand_frame_session.json", {
+                    "effect": effect_name,
+                    "strength": effect_strength,
+                    "palette": ACTIVE_PALETTE,
+                    "show_skeleton": show_skeleton,
+                    "frame_feather": config.frame_feather,
+                })
+                print("Saved session -> hand_frame_session.json")
+            elif key == ord('o'):
+                try:
+                    session = load_session("hand_frame_session.json")
+                    effect_names = [name for name, _ in EFFECTS]
+                    if session.get("effect") in effect_names:
+                        effect_idx = effect_names.index(session["effect"])
+                    effect_strength = max(0.0, min(1.0, float(session.get("strength", 1.0))))
+                    show_skeleton = bool(session.get("show_skeleton", False))
+                    print("Loaded session -> hand_frame_session.json")
+                except (FileNotFoundError, ValueError, json.JSONDecodeError):
+                    print("No valid hand_frame_session.json was found.")
+            elif ord('1') <= key <= ord(str(len(PRESETS))):
+                preset_name, preset_effect, preset_strength = PRESETS[key - ord('1')]
+                effect_names = [name for name, _ in EFFECTS]
+                effect_idx = effect_names.index(preset_effect)
+                effect_strength = preset_strength
             elif key == ord(' '):
                 effect_idx = (effect_idx + 1) % len(EFFECTS)
             elif key == ord('r'):
                 if writer is None:
-                    writer, rec_path = start_recording(w, h)
+                    writer, rec_path = start_recording(
+                        w,
+                        h,
+                        config.recording_fps,
+                        config.recording_directory,
+                    )
                     rec_start = cv2.getTickCount()
                     frames_written = 0
                 else:
@@ -529,5 +739,36 @@ def main():
         cv2.destroyAllWindows()
 
 
+def build_parser():
+    parser = argparse.ArgumentParser(description="Hand Frame FX webcam app")
+    parser.add_argument("--camera", type=int, default=0, help="Camera device index")
+    parser.add_argument("--width", type=int, default=960, help="Requested camera width")
+    parser.add_argument("--height", type=int, default=540, help="Requested camera height")
+    parser.add_argument("--show-skeleton", action="store_true", help="Show hand landmarks")
+    parser.add_argument("--strength", type=float, default=1.0, help="Effect strength from 0.0 to 1.0")
+    parser.add_argument("--recording-dir", default=None, help="Folder for saved recordings")
+    parser.add_argument("--feather", type=int, default=11, help="Frame edge softness in pixels")
+    parser.add_argument("--palette", default="default", help="Color palette name")
+    parser.add_argument("--palette-file", default=None, help="JSON file with custom palettes")
+    parser.add_argument("--video", default=None, help="MP4 or AVI file to process instead of the webcam")
+    return parser
+
+
+def cli(argv=None):
+    args = build_parser().parse_args(argv)
+    main(AppConfig(
+        camera_index=args.camera,
+        frame_width=args.width,
+        frame_height=args.height,
+        show_skeleton=args.show_skeleton,
+        effect_strength=max(0.0, min(1.0, args.strength)),
+        recording_directory=args.recording_dir,
+        frame_feather=max(0, args.feather),
+        palette=args.palette,
+        palette_file=args.palette_file,
+        video_path=args.video,
+    ))
+
+
 if __name__ == "__main__":
-    main()
+    cli()

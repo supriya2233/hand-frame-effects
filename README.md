@@ -26,10 +26,10 @@ Bring your two hands close together and spread them apart to switch effects, or 
 
 ## Setup
 
-1. Clone the repository:
+1. Clone the repository and enter the project folder:
    ```bash
-   git clone YOUR_REPOSITORY_URL
-   cd YOUR_PROJECT_FOLDER
+   git clone <your-repository-url>
+   cd hand-frame-fx
    ```
 
 2. Create and activate a Python 3.11 virtual environment:
@@ -124,7 +124,21 @@ The app processes webcam frames on the local computer. It does not send webcam f
 
 ## Performance
 
-Effect processing is limited to a working resolution of 420 pixels by default. Run a local benchmark with:
+Effect processing is capped at a working resolution of `420px` by default so large hand frames stay responsive. Measured locally with `python benchmark_effects.py --width 640 --height 480 --repeats 20`:
+
+| Effect | Avg. Frame Time |
+| --- | --- |
+| `duotone` | 0.77 ms |
+| `grid` | 1.26 ms |
+| `comic` | 1.88 ms |
+| `holographic` | 3.72 ms |
+| `colorpop red` | 4.17 ms |
+| `neon bloom` | 4.36 ms |
+| `paper` | 7.38 ms |
+| `hero suit` | 9.51 ms |
+| `glass` | 12.92 ms |
+
+Run your own local benchmark with:
 ```bash
 python benchmark_effects.py --width 640 --height 480 --repeats 20
 ```
@@ -143,7 +157,3 @@ Run the test suite with:
 ```bash
 python -m unittest discover -s tests -v
 ```
-
-## Portfolio demo
-
-Add a short GIF or MP4 demo, a contact-sheet image, and screenshots here after testing the app.
